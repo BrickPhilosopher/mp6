@@ -166,11 +166,12 @@ int mp6_rans_encode(const uint8_t *in, int in_len, uint8_t *out, int out_cap) {
 }
 
 int mp6_rans_decode(const uint8_t *in, int in_len, uint8_t *out, int out_cap) {
-    if (in_len < 6) return -1;
+    if (in_len < 6 || out_cap < 0) return -1;
     uint32_t orig_len = read_u32_le(in);
     uint16_t active = read_u16_le(in + 4);
-    if ((int)orig_len > out_cap) return -1;
+    if (orig_len > (uint32_t)out_cap) return -1;
     if (orig_len == 0) return 0;
+    if (active == 0 || active > 256) return -1;
 
     int hdr_len = 6 + (int)active * 3 + 4;
     if (in_len < hdr_len) return -1;
@@ -183,8 +184,10 @@ int mp6_rans_decode(const uint8_t *in, int in_len, uint8_t *out, int out_cap) {
     for (int k = 0; k < (int)active; k++) {
         uint8_t s = in[p++];
         uint16_t f = read_u16_le(in + p); p += 2;
+        if (f == 0 || f > RANS_M || freqs[s] != 0) return -1;
         freqs[s] = f;
         sum_f += f;
+        if (sum_f > RANS_M) return -1;
     }
     if (sum_f != RANS_M) return -1;
 
@@ -194,6 +197,7 @@ int mp6_rans_decode(const uint8_t *in, int in_len, uint8_t *out, int out_cap) {
         cum[s + 1] = (uint16_t)(cum[s] + freqs[s]);
         for (int k = cum[s]; k < cum[s + 1]; k++) lut[k] = (uint8_t)s;
     }
+    if (cum[256] != RANS_M) return -1;
 
     uint32_t state = read_u32_le(in + p); p += 4;
     for (uint32_t i = 0; i < orig_len; i++) {
@@ -957,7 +961,7 @@ void mp6_unapply_illum_field(
 }
 
 /* =========================================================================
- * 5. QUARTER-PEL RDO MOTION ESTIMATION, WARPING & NEURAL MLP (NATURAL TRACK)
+ * 5. QUARTER-PEL RDO MOTION ESTIMATION, WARPING & OPTIONAL DEBLOCKING MLP (TRACK 1)
  * ========================================================================= */
 static inline float sample_bilinear_f(const float *img, int H, int W, int C, float y, float x, int c) {
     if (y < 0.0f) y = 0.0f;
@@ -1170,7 +1174,7 @@ void mp6_warp_qpel_smooth(
     }
 }
 
-/* Per-clip Quantized Neural Synthesis MLP (identical math to v0.4, clean OpenMP) */
+/* Per-clip Quantized int8 Deblocking MLP (clean OpenMP) */
 static inline float silu_f(float x) { return x / (1.0f + expf(-x)); }
 static inline float silu_grad_f(float x) {
     float s = 1.0f / (1.0f + expf(-x));

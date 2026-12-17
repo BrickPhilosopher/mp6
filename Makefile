@@ -1,5 +1,8 @@
 CC ?= gcc
-CFLAGS ?= -O3 -march=native -fopenmp -shared -fPIC -Wall -Wextra -Wno-unused-parameter -Wno-unused-function
+CFLAGS ?= -O3 -fopenmp -shared -fPIC -Wall -Wextra -Wno-unused-parameter -Wno-unused-function
+ifdef MP6_MARCH_NATIVE
+CFLAGS += -march=native
+endif
 LDFLAGS ?= -lm
 
 .PHONY: all test bench clean

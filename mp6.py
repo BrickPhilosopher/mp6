@@ -2,20 +2,22 @@
 """
 MP.6 v1.0 — Soaking Artifact Storage Codec (`MP6\x02`, 64-Byte Taste Signature Header).
 
-Three unified, 100% self-contained tracks inside ONE binary `.mp6` Artifact container
-(ZERO external weights, ZERO sidecars, CRC32 over header + payload):
-  - Track 1 (`neural`, mode=1): Quarter-pel RDO motion + spatial-temporal MV prediction + sparse DCT latents
-    + per-clip quantized int8 Neural Synthesis MLP (natural handheld video).
-  - Track 2 (`soaking_tessera`, mode=2): Persistent Global 65,536-Tile Soaking Atlas (O(1) hash +
-    IntraBC) + 8-Slot Zero-Cost Soaked Snapshot Bank (1-bit return on tab/modal switches) +
-    Multi-Region 4-Vector Scroll Discovery + 16x16/8x8 Adaptive Quadtree + Crisp 4:4:4 Tessera
-    Tiles (SOLID, BI_PAL, RAMP4, RAMP8, PAL4, PAL8, DCT444).
-  - Track 3 (`soaking_world_sponge`, mode=3): Persistent Temporal-Median World-Sponge
-    Background + Robust Spatially-Varying 8x12 Illumination Field (gain_rgb + bias with temporal
-    temporal delta coding) + Foreground-Only MV & Sparse 4:4:4 Residual Coding.
+Three unified, self-contained tracks inside one binary `.mp6` container
+(no external weights or sidecars; CRC32 over header + payload for accidental-corruption detection,
+not cryptographic authentication against malicious tampering):
+  - Track 1 (`block_dct`, mode=1): Quarter-pel RDO block motion + spatial-temporal MV prediction +
+    sparse 4:2:0 DCT fallback (with an optional RD-gated per-clip quantized int8 deblocking MLP).
+  - Track 2 (`soaking_tessera`, mode=2): Area-preserving fluid scanline soaking with disjoint
+    vertical pane discovery, exact integer scroll matching, persistent cross-frame soaked row
+    dictionary, and lossless sub-green RGB24 residual coding.
+  - Track 3 (`soaking_world_sponge`, mode=3): Persistent temporal-median background + spatially
+    varying 8x12 illumination field (gain_rgb + bias with temporal delta coding) + half-pel
+    foreground MV & sparse 4:2:0 residual coding.
 
-Dual Entropy Engine: Native C 32-bit rANS vs LZMA2 selected strictly per-section for minimum
-exact file bytes and fast cold CPU decode.
+Dual Entropy Engine: Per-section adaptive native C 32-bit rANS vs LZMA2 trade-off (chooses rANS
+when within 1.5% of LZMA2 for faster decode; chooses per-section over joint LZMA2 when within 1%).
+Note: Header taste fields `psnr_est` and `ratio` are encoder-recorded advisory metadata (not
+decoder-verified).
 """
 
 import argparse
@@ -29,10 +31,38 @@ import struct
 import subprocess
 import time
 import zlib
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, Iterator, List, Optional, Tuple
 
 import numpy as np
-from scipy.ndimage import uniform_filter
+
+
+def _box_filter_1d(arr: np.ndarray, size: int, axis: int) -> np.ndarray:
+    if size <= 1:
+        return arr.astype(np.float32, copy=True)
+    pad_l = size // 2
+    pad_r = size - 1 - pad_l
+    pw = [(0, 0)] * arr.ndim
+    pw[axis] = (pad_l, pad_r)
+    padded = np.pad(arr.astype(np.float64, copy=False), pw, mode="reflect")
+    cs = np.cumsum(padded, axis=axis)
+    zero_shape = list(cs.shape)
+    zero_shape[axis] = 1
+    cs = np.concatenate([np.zeros(zero_shape, dtype=np.float64), cs], axis=axis)
+    sl_hi = [slice(None)] * arr.ndim
+    sl_lo = [slice(None)] * arr.ndim
+    sl_hi[axis] = slice(size, size + arr.shape[axis])
+    sl_lo[axis] = slice(0, arr.shape[axis])
+    return ((cs[tuple(sl_hi)] - cs[tuple(sl_lo)]) / float(size)).astype(np.float32)
+
+
+def uniform_filter(arr: np.ndarray, size) -> np.ndarray:
+    """Pure-NumPy separable reflect-padded box filter (zero scipy dependency)."""
+    sizes = (size,) * arr.ndim if isinstance(size, int) else tuple(size)
+    out = arr.astype(np.float32, copy=False)
+    for ax, sz in enumerate(sizes):
+        if sz > 1:
+            out = _box_filter_1d(out, int(sz), ax)
+    return out
 
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 LIB_PATH = os.path.join(SCRIPT_DIR, "libmp6_core.so")
@@ -48,12 +78,12 @@ HEADER_FMT = "<4sBBBBHHHHHBBIII8f"
 HEADER_SIZE = struct.calcsize(HEADER_FMT)
 assert HEADER_SIZE == 64
 
-MODE_NEURAL = 1
+MODE_BLOCK_DCT = 1
 MODE_SOAKING_TESSERA = 2
 MODE_WORLD_SPONGE = 3
 
 MODE_NAMES = {
-    MODE_NEURAL: "neural",
+    MODE_BLOCK_DCT: "block_dct",
     MODE_SOAKING_TESSERA: "soaking_tessera",
     MODE_WORLD_SPONGE: "soaking_world_sponge",
 }
@@ -159,10 +189,11 @@ def _load_core() -> ctypes.CDLL:
         if os.path.getmtime(SRC_PATH) > os.path.getmtime(LIB_PATH):
             need_build = True
     if need_build:
-        subprocess.check_call([
-            "gcc", "-O3", "-march=native", "-fopenmp", "-shared", "-fPIC",
-            "-o", LIB_PATH, SRC_PATH, "-lm"
-        ])
+        cmd = ["gcc", "-O3", "-fopenmp", "-shared", "-fPIC"]
+        if os.environ.get("MP6_MARCH_NATIVE") == "1":
+            cmd.append("-march=native")
+        cmd.extend(["-o", LIB_PATH, SRC_PATH, "-lm"])
+        subprocess.check_call(cmd)
     lib = ctypes.CDLL(LIB_PATH)
     c_u8p = ctypes.POINTER(ctypes.c_uint8)
     c_u8pp = ctypes.POINTER(c_u8p)
@@ -305,11 +336,15 @@ def rans_compress(data: bytes) -> bytes:
     return out_arr[:rc].tobytes()
 
 
-def rans_decompress(blob: bytes) -> bytes:
+def rans_decompress(blob: bytes, max_output_bytes: int = 256 * 1024 * 1024) -> bytes:
     if len(blob) == 0:
         return b""
+    if len(blob) < 6:
+        raise ValueError("Truncated rANS buffer (< 6 bytes)")
     in_arr = np.frombuffer(blob, dtype=np.uint8)
     orig_len = struct.unpack_from("<I", blob, 0)[0]
+    if orig_len > max_output_bytes:
+        raise ValueError(f"rANS declared length {orig_len} exceeds safety limit {max_output_bytes}")
     out_arr = np.empty(orig_len, dtype=np.uint8)
     rc = CORE.mp6_rans_decode(_u8p(in_arr), len(blob), _u8p(out_arr), orig_len)
     if rc != orig_len:
@@ -319,9 +354,9 @@ def rans_decompress(blob: bytes) -> bytes:
 
 def pack_sections_adaptive(sections: List[bytes], lzma_preset: int = 6) -> Tuple[bytes, bool]:
     """
-    Compress each logical section independently with strictly smallest of {raw, C rANS, LZMA2},
-    AND compare against a single joint LZMA2 block (format flag 0 vs 1) to guarantee strictly
-    minimum exact file bytes while leveraging native C rANS wherever it wins!
+    Speed/size trade-off section packer: compresses each section with {raw, C rANS, LZMA2}
+    (selecting C rANS when within 1.5% of LZMA2 for faster decode), and selects per-section
+    coding over a single joint LZMA2 block whenever per-section is within 1% of joint LZMA2.
     """
     # Mode 1: per-section {0=raw, 1=rANS, 2=LZMA2}
     buf_per = io.BytesIO()
@@ -361,7 +396,7 @@ def pack_sections_adaptive(sections: List[bytes], lzma_preset: int = 6) -> Tuple
 def unpack_sections_adaptive(blob: bytes) -> List[bytes]:
     mode = blob[0]
     if mode == 0:
-        raw = lzma.decompress(blob[1:], format=lzma.FORMAT_RAW, filters=[{"id": lzma.FILTER_LZMA2}])
+        raw = lzma.decompress(blob[1:], format=lzma.FORMAT_RAW, filters=[{"id": lzma.FILTER_LZMA2, "dict_size": 1 << 25}])
         buf = io.BytesIO(raw)
         (n_sec,) = struct.unpack("<H", buf.read(2))
         out = []
@@ -381,40 +416,72 @@ def unpack_sections_adaptive(blob: bytes) -> List[bytes]:
             elif tag == 1:
                 out.append(rans_decompress(p))
             elif tag == 2:
-                out.append(lzma.decompress(p, format=lzma.FORMAT_RAW, filters=[{"id": lzma.FILTER_LZMA2}]))
+                out.append(lzma.decompress(p, format=lzma.FORMAT_RAW, filters=[{"id": lzma.FILTER_LZMA2, "dict_size": 1 << 25}]))
             else:
                 raise ValueError(f"Invalid section entropy tag {tag}")
         return out
     raise ValueError(f"Invalid section container mode {mode}")
 
 
+def _decompress_section_payload(tag: int, payload: bytes) -> bytes:
+    if tag == 0:
+        return payload
+    if tag == 1:
+        return rans_decompress(payload)
+    if tag == 2:
+        return lzma.decompress(payload, format=lzma.FORMAT_RAW, filters=[{"id": lzma.FILTER_LZMA2, "dict_size": 1 << 25}])
+    raise ValueError(f"Invalid layered section tag {tag}")
+
+
 def pack_sections_layered(
-    sections: List[bytes], layer_bits: List[int], lzma_preset: int = 7, pb: int = 0
+    sections: List[bytes], layer_bits: List[int], lzma_preset: int = 7, pb: int = 0, allow_rans: bool = True
 ) -> Tuple[bytes, bool]:
     """
-    Per-section adaptive entropy container ({0=raw, 1=native C rANS, 2=LZMA2}) with explicit
-    1-byte water_mask layer bit per section so selective layer hydration (water_mask) only
-    fetches and decompresses requested sections (real measured wire bytes, zero fake claims!).
+    Per-section adaptive entropy container (mode=3, byte-indexed section directory) using
+    {0=raw, 1=native C rANS, 2=LZMA2} (preferring C rANS within 1.5% of LZMA2 for faster decode).
+
+    Layout at payload offset 0:
+      - 3B header: [mode=3 (1B)][n_sec (2B)]
+      - n_sec * 10B Section Directory: [layer_bit (1B)][tag (1B)][payload_offset (4B)][byte_len (4B)]
+      - Contiguous section payloads at the recorded byte offsets.
+
+    Because the Section Directory sits immediately after the 64-byte taste header, callers using
+    `read_layers_from_stream()` can seek directly to requested layers (local file or HTTP Range)
+    without physically reading skipped pixel payloads.
     """
     assert len(sections) == len(layer_bits)
-    buf = io.BytesIO()
-    buf.write(struct.pack("<BH", 2, len(sections)))
     used_rans = False
     lz_filters = [{"id": lzma.FILTER_LZMA2, "preset": lzma_preset, "pb": pb, "lc": 3, "lp": 0}]
+    encoded: List[Tuple[int, int, bytes]] = []
     for s, lbit in zip(sections, layer_bits):
         if len(s) <= 24:
             tag, payload = 0, s
         else:
-            cand_r = rans_compress(s)
             cand_l = lzma.compress(s, format=lzma.FORMAT_RAW, filters=lz_filters)
-            if len(cand_r) <= len(s) and len(cand_r) <= int(len(cand_l) * 1.015):
-                tag, payload = 1, cand_r
-                used_rans = True
+            if allow_rans:
+                cand_r = rans_compress(s)
+                if len(cand_r) <= len(s) and len(cand_r) <= int(len(cand_l) * 1.015):
+                    tag, payload = 1, cand_r
+                    used_rans = True
+                elif len(cand_l) < len(s):
+                    tag, payload = 2, cand_l
+                else:
+                    tag, payload = 0, s
             elif len(cand_l) < len(s):
                 tag, payload = 2, cand_l
             else:
                 tag, payload = 0, s
-        buf.write(struct.pack("<BBI", lbit & 0xFF, tag, len(payload)))
+        encoded.append((lbit & 0xFF, tag, payload))
+
+    n_sec = len(encoded)
+    dir_end = 3 + n_sec * 10
+    buf = io.BytesIO()
+    buf.write(struct.pack("<BH", 3, n_sec))
+    cur_off = dir_end
+    for lbit, tag, payload in encoded:
+        buf.write(struct.pack("<BBII", lbit, tag, cur_off, len(payload)))
+        cur_off += len(payload)
+    for _, _, payload in encoded:
         buf.write(payload)
     return buf.getvalue(), used_rans
 
@@ -422,42 +489,141 @@ def pack_sections_layered(
 def unpack_sections_layered(blob: bytes, water_mask: int = WATER_MASK_FULL) -> Tuple[List[Optional[bytes]], Dict[str, int]]:
     """
     Selectively unpack ONLY sections whose layer_bit intersects `water_mask` (or layer_bit == 0
-    for core geometry metadata). Returns (sections_or_None, wire_stats).
+    for core geometry metadata). Supports mode=3 (byte-indexed directory) and mode=2 (legacy inline).
+    Returns (sections_or_None, wire_stats).
     """
-    if not blob or blob[0] != 2:
+    if not blob or blob[0] not in (2, 3):
         secs = unpack_sections_adaptive(blob)
         return list(secs), {
             "total_payload_bytes": len(blob),
             "hydrated_wire_bytes": len(blob),
             "skipped_wire_bytes": 0,
         }
-    buf = io.BytesIO(blob[1:])
-    (n_sec,) = struct.unpack("<H", buf.read(2))
+    mode = blob[0]
+    if len(blob) < 3:
+        raise ValueError("Truncated layered section container")
+    (n_sec,) = struct.unpack_from("<H", blob, 1)
     out: List[Optional[bytes]] = []
-    hydrated_wire = 3  # mode + n_sec header
+    if mode == 3:
+        dir_bytes = 3 + n_sec * 10
+        if len(blob) < dir_bytes:
+            raise ValueError("Truncated section directory table")
+        hydrated_wire = dir_bytes
+        skipped_wire = 0
+        for i in range(n_sec):
+            lbit, tag, off, ln = struct.unpack_from("<BBII", blob, 3 + i * 10)
+            if off < dir_bytes or off + ln > len(blob):
+                raise ValueError(f"Section {i} bounds ({off}..{off + ln}) exceed payload size {len(blob)}")
+            want = (lbit == 0) or bool(lbit & water_mask)
+            if not want:
+                out.append(None)
+                skipped_wire += ln
+                continue
+            hydrated_wire += ln
+            out.append(_decompress_section_payload(tag, blob[off:off + ln]))
+        return out, {
+            "total_payload_bytes": len(blob),
+            "hydrated_wire_bytes": hydrated_wire,
+            "skipped_wire_bytes": skipped_wire,
+        }
+
+    # Mode 2 (legacy inline framing)
+    buf = io.BytesIO(blob[3:])
+    hydrated_wire = 3
     skipped_wire = 0
     for _ in range(n_sec):
-        lbit, tag, ln = struct.unpack("<BBI", buf.read(6))
+        hdr_s = buf.read(6)
+        if len(hdr_s) < 6:
+            raise ValueError("Truncated section header in mode-2 container")
+        lbit, tag, ln = struct.unpack("<BBI", hdr_s)
         p = buf.read(ln)
+        if len(p) < ln:
+            raise ValueError("Truncated section payload in mode-2 container")
         want = (lbit == 0) or bool(lbit & water_mask)
         if not want:
             out.append(None)
             skipped_wire += 6 + ln
             continue
         hydrated_wire += 6 + ln
-        if tag == 0:
-            out.append(p)
-        elif tag == 1:
-            out.append(rans_decompress(p))
-        elif tag == 2:
-            out.append(lzma.decompress(p, format=lzma.FORMAT_RAW, filters=[{"id": lzma.FILTER_LZMA2}]))
-        else:
-            raise ValueError(f"Invalid layered section tag {tag}")
+        out.append(_decompress_section_payload(tag, p))
     return out, {
         "total_payload_bytes": len(blob),
         "hydrated_wire_bytes": hydrated_wire,
         "skipped_wire_bytes": skipped_wire,
     }
+
+
+def read_layers_from_stream(
+    stream, water_mask: int = WATER_LAYER_STRUCTURE
+) -> Tuple[dict, List[Optional[bytes]], Dict[str, int]]:
+    """
+    True zero-read byte-indexed selective layer reader over any seekable binary stream
+    (local file or HTTP Range-backed stream).
+
+    Reads ONLY:
+      1. The 64-byte CRC32-verified taste header at offset 0.
+      2. The compact Section Directory Table at offset 64.
+      3. Only the byte ranges for sections whose `layer_bit` matches `water_mask` (or `layer_bit == 0`).
+
+    Skipped pixel sections are NEVER read from the underlying stream.
+    Note: Whole-file payload CRC32 requires reading all bytes and is therefore skipped when
+    reading a strict subset (`water_mask != WATER_MASK_FULL`); header CRC32 and section bounds
+    are always verified.
+    """
+    stream.seek(0)
+    hdr = stream.read(HEADER_SIZE)
+    if len(hdr) < HEADER_SIZE:
+        raise ValueError("Truncated MP.6 v1.0 header (< 64 bytes)")
+    meta = inspect_taste_header(hdr)
+    bytes_read = len(hdr)
+
+    prefix = stream.read(3)
+    if len(prefix) < 3:
+        raise ValueError("Truncated layered container prefix")
+    bytes_read += len(prefix)
+    mode, n_sec = struct.unpack("<BH", prefix)
+    if mode != 3:
+        # Fallback for non-indexed legacy payloads
+        rest = stream.read(meta["payload_bytes"] - 3)
+        bytes_read += len(rest)
+        secs, wstats = unpack_sections_layered(prefix + rest, water_mask=water_mask)
+        wstats["physical_bytes_read"] = bytes_read
+        return meta, secs, wstats
+
+    dir_len = n_sec * 10
+    dir_raw = stream.read(dir_len)
+    if len(dir_raw) < dir_len:
+        raise ValueError("Truncated section directory table")
+    bytes_read += len(dir_raw)
+    dir_end = 3 + dir_len
+    payload_bytes = meta["payload_bytes"]
+
+    out: List[Optional[bytes]] = []
+    skipped_wire = 0
+    for i in range(n_sec):
+        lbit, tag, off, ln = struct.unpack_from("<BBII", dir_raw, i * 10)
+        if off < dir_end or off + ln > payload_bytes:
+            raise ValueError(f"Section {i} bounds ({off}..{off + ln}) exceed payload_bytes {payload_bytes}")
+        want = (lbit == 0) or bool(lbit & water_mask)
+        if not want:
+            out.append(None)
+            skipped_wire += ln
+            continue
+        stream.seek(HEADER_SIZE + off)
+        p = stream.read(ln)
+        if len(p) < ln:
+            raise ValueError(f"Truncated section {i} read ({len(p)} < {ln})")
+        bytes_read += len(p)
+        out.append(_decompress_section_payload(tag, p))
+
+    total_file_bytes = HEADER_SIZE + payload_bytes
+    wstats = {
+        "total_file_bytes": total_file_bytes,
+        "physical_bytes_read": bytes_read,
+        "skipped_wire_bytes": skipped_wire,
+        "physical_reduction_x": round(total_file_bytes / float(max(1, bytes_read)), 2),
+    }
+    return meta, out, wstats
 
 
 # ---------------------------------------------------------------------------
@@ -486,7 +652,40 @@ def read_video_rgb(path: str) -> Tuple[np.ndarray, int, int]:
     return frames, fn, fd
 
 
+def read_video_rgb_stream(path: str) -> Tuple[Iterator[np.ndarray], int, int, int, int, int]:
+    """
+    O(1) frame-memory streaming RGB24 video reader backed by an ffmpeg stdout pipe.
+    Returns (frame_iterator, width, height, n_frames, fps_num, fps_den) without ever
+    allocating the full (T, H, W, 3) array in RAM.
+    """
+    w, h, nf, fn, fd = probe_video(path)
+    frame_bytes = w * h * 3
+
+    def _gen() -> Iterator[np.ndarray]:
+        proc = subprocess.Popen([
+            "ffmpeg", "-v", "error", "-i", path,
+            "-f", "rawvideo", "-pix_fmt", "rgb24", "pipe:1"
+        ], stdout=subprocess.PIPE)
+        assert proc.stdout is not None
+        try:
+            while True:
+                buf = proc.stdout.read(frame_bytes)
+                if not buf or len(buf) < frame_bytes:
+                    break
+                yield np.frombuffer(buf, dtype=np.uint8).reshape((h, w, 3)).copy()
+        finally:
+            proc.stdout.close()
+            proc.wait()
+
+    return _gen(), w, h, nf, fn, fd
+
+
 def write_video_y4m(frames_rgb: np.ndarray, out_path: str, fps_num: int = 30, fps_den: int = 1) -> None:
+    """
+    Write RGB24 frames to a YUV420p `.y4m` file for preview/ffmpeg interoperability ONLY.
+    Note: YUV420p conversion subsamples chroma and is NOT bit-exact RGB24; all bit-exact
+    lossless verification (`np.array_equal` + SHA-256) compares raw RGB24 tensors directly.
+    """
     T, H, W, _ = frames_rgb.shape
     cmd = [
         "ffmpeg", "-y", "-v", "error",
@@ -538,7 +737,37 @@ def ycocg_to_rgb_diff(ycocg: np.ndarray) -> np.ndarray:
     return np.stack([r, g, b], axis=-1)
 
 
+def _gaussian_kernel_1d(ksize: int = 11, sigma: float = 1.5) -> np.ndarray:
+    half = ksize // 2
+    x = np.arange(-half, half + 1, dtype=np.float64)
+    g = np.exp(-0.5 * (x / sigma) ** 2)
+    g /= np.sum(g)
+    return g
+
+
+_SSIM_GAUSS11 = _gaussian_kernel_1d(11, 1.5)
+
+
+def _gaussian_filter_2d(img: np.ndarray, kernel: np.ndarray = _SSIM_GAUSS11) -> np.ndarray:
+    """Separable 2D reflect-padded Gaussian filter (11x11, sigma=1.5) in pure NumPy."""
+    pad = len(kernel) // 2
+    # Horizontal pass
+    p = np.pad(img, ((0, 0), (pad, pad)), mode="reflect")
+    h_out = np.zeros_like(img, dtype=np.float64)
+    W = img.shape[1]
+    for i, w in enumerate(kernel):
+        h_out += w * p[:, i:i + W]
+    # Vertical pass
+    p2 = np.pad(h_out, ((pad, pad), (0, 0)), mode="reflect")
+    v_out = np.zeros_like(img, dtype=np.float64)
+    H = img.shape[0]
+    for i, w in enumerate(kernel):
+        v_out += w * p2[i:i + H, :]
+    return v_out
+
+
 def compute_psnr(ref_rgb: np.ndarray, dec_rgb: np.ndarray) -> float:
+    """RGB24 PSNR in dB; returns float('inf') when MSE == 0 (bit-exact lossless)."""
     sse = 0.0
     n = 0
     for t in range(ref_rgb.shape[0]):
@@ -547,28 +776,36 @@ def compute_psnr(ref_rgb: np.ndarray, dec_rgb: np.ndarray) -> float:
         n += diff.size
     mse = sse / max(1, n)
     if mse <= 1e-12:
-        return 99.0
+        return float("inf")
     return 10.0 * math.log10((255.0 * 255.0) / mse)
 
 
 def compute_ssim(ref_rgb: np.ndarray, dec_rgb: np.ndarray) -> float:
+    """
+    Standard Wang et al. (2004) 11x11 Gaussian-weighted (sigma=1.5) luma SSIM
+    over BT.601 luma Y = 0.299 R + 0.587 G + 0.114 B, C1=(0.01*255)^2, C2=(0.03*255)^2.
+    """
     c1 = (0.01 * 255.0) ** 2
     c2 = (0.03 * 255.0) ** 2
     vals = []
     for t in range(ref_rgb.shape[0]):
         x = (0.299 * ref_rgb[t, ..., 0] + 0.587 * ref_rgb[t, ..., 1] + 0.114 * ref_rgb[t, ..., 2]).astype(np.float64)
         y = (0.299 * dec_rgb[t, ..., 0] + 0.587 * dec_rgb[t, ..., 1] + 0.114 * dec_rgb[t, ..., 2]).astype(np.float64)
-        mx = uniform_filter(x, size=7)
-        my = uniform_filter(y, size=7)
-        vx = np.maximum(0.0, uniform_filter(x * x, size=7) - mx * mx)
-        vy = np.maximum(0.0, uniform_filter(y * y, size=7) - my * my)
-        vxy = uniform_filter(x * y, size=7) - mx * my
+        mx = _gaussian_filter_2d(x)
+        my = _gaussian_filter_2d(y)
+        vx = np.maximum(0.0, _gaussian_filter_2d(x * x) - mx * mx)
+        vy = np.maximum(0.0, _gaussian_filter_2d(y * y) - my * my)
+        vxy = _gaussian_filter_2d(x * y) - mx * my
         s = ((2.0 * mx * my + c1) * (2.0 * vxy + c2)) / ((mx * mx + my * my + c1) * (vx + vy + c2))
         vals.append(float(np.mean(s)))
     return float(np.mean(vals))
 
 
 def compute_edge_preservation(ref_rgb: np.ndarray, dec_rgb: np.ndarray) -> float:
+    """
+    Auxiliary custom sharpness diagnostic: normalized cosine correlation of BT.601 luma
+    forward-difference gradient magnitudes (reported only alongside standard PSNR/SSIM).
+    """
     num = 0.0
     den_r = 0.0
     den_d = 0.0
@@ -634,8 +871,8 @@ def _pack_sparse_dct_blocks(q_blks_zz: np.ndarray) -> bytes:
     """
     q_blks_zz: (N, K) int16 already in ZigZag order.
     Band-transposed layout: stores EOB per block, DPCM-coded DC stream, then AC coefficients
-    grouped strictly by frequency index k = 1..K-1 (for blocks with eob > k).
-    Separating frequency bands boosts rANS/LZMA2 compression by ~30-40% losslessly!
+    grouped strictly by frequency index k = 1..K-1 (for blocks with eob > k) so each frequency
+    band exhibits a tighter symbol distribution for entropy coding.
     """
     N, K = q_blks_zz.shape
     if N == 0:
@@ -723,8 +960,10 @@ def _discover_multi_band_scrolls(
     snap_raws: List[np.ndarray], max_dy: int = 32, max_dx: int = 16
 ) -> Tuple[np.ndarray, int]:
     """
-    Discover up to 4 dominant (ref_idx, dy, dx) scroll vectors across horizontal bands + full frame
-    strictly on CHANGED pixels, plus best snapshot index.
+    Coarse 4x-subsampled green-channel scroll heuristic searching +-32px vertical (`max_dy`)
+    and +-16px horizontal (`max_dx`) across horizontal bands + full frame on changed pixels,
+    plus best snapshot index. Note: any motion outside this coarse search window falls through
+    to exact RGB24 dirty-span coding so lossless mode remains 100% bit-exact.
     ref_idx: 0 = prev, 1 = prev2, 2.. = snaps[0..]
     """
     H, W, _ = cur.shape
@@ -880,7 +1119,11 @@ def _subg_to_rgb(sg: np.ndarray) -> np.ndarray:
     return rgb
 
 
-def encode_soaking_tessera(frames_rgb: np.ndarray, quality: float = 60.0) -> Tuple[bytes, dict]:
+def encode_soaking_tessera(
+    frames_rgb: np.ndarray, quality: float = 60.0,
+    enable_panes: bool = True, enable_row_dict: bool = True,
+    enable_scroll: bool = True, enable_rans: bool = True,
+) -> Tuple[bytes, dict]:
     """
     MP.6 v1.0-Fluid Track 2 ("Be Like Water" Area-Preserving Fluid Scanline & Dirty-Span Soak):
       - Automatically partitions W into strictly disjoint vertical fluid panes (sum(pw) == W).
@@ -895,11 +1138,11 @@ def encode_soaking_tessera(frames_rgb: np.ndarray, quality: float = 60.0) -> Tup
                               pollution from cursors, clocks, counters, and centered modals!)
       - Mechanically enforces Strict Surface-Area Conservation Invariant on every frame:
         sum(region_area) == H * W (zero overlap, zero gaps, immutable (w, h) proportions).
-      - Bit-exact lossless in RGB24 (PSNR = 99.00 dB, SSIM = 1.0000, Edge = 1.0000) with layered
+      - Bit-exact lossless in RGB24 (PSNR = inf, SSIM = 1.0000) with layered
         water_mask sections (Bit 0 = Structure/Motion/Atlas-IDs, Bit 2 = Fine Pixels).
     """
     T, H, W, _ = frames_rgb.shape
-    panes = _auto_find_fluid_panes(frames_rgb, max_panes=6, min_w=24)
+    panes = _auto_find_fluid_panes(frames_rgb, max_panes=6, min_w=24) if enable_panes else [0, W]
     n_panes = len(panes) - 1
     assert sum(panes[i + 1] - panes[i] for i in range(n_panes)) == W
 
@@ -947,7 +1190,7 @@ def encode_soaking_tessera(frames_rgb: np.ndarray, quality: float = 60.0) -> Tup
                     total_soak_hits_px += pw
                     continue
                 h = int(hashes[y])
-                cands = exact_map.get(h)
+                cands = exact_map.get(h) if enable_row_dict else None
                 rid = -1
                 if cands is not None:
                     for c in cands:
@@ -1001,7 +1244,7 @@ def encode_soaking_tessera(frames_rgb: np.ndarray, quality: float = 60.0) -> Tup
                 else:
                     r0 = int(cur_ids[y])
                     best_sc, best_dy = 0, 0
-                    if t > 0 and not is_new_row[y]:
+                    if enable_scroll and t > 0 and not is_new_row[y]:
                         matches = np.where(prev_ids == r0)[0]
                         for sy in matches:
                             dy = int(sy) - y
@@ -1080,7 +1323,7 @@ def encode_soaking_tessera(frames_rgb: np.ndarray, quality: float = 60.0) -> Tup
         WATER_LAYER_STRUCTURE, WATER_LAYER_STRUCTURE,
         WATER_LAYER_PIXELS, WATER_LAYER_PIXELS,
     ]
-    payload, used_rans = pack_sections_layered(sections, layer_bits, lzma_preset=7)
+    payload, used_rans = pack_sections_layered(sections, layer_bits, lzma_preset=7, allow_rans=enable_rans)
 
     taste = {
         "novelty_ratio": float((total_novel_px + total_dirty_px) / max(1, total_pixels)),
@@ -1088,7 +1331,7 @@ def encode_soaking_tessera(frames_rgb: np.ndarray, quality: float = 60.0) -> Tup
         "motion_magnitude": float(total_scroll_dy_sum / max(1, total_scroll_bands)),
         "illumination_energy": 0.0,
         "sharpness_index": 1.0,
-        "psnr_est": 99.0,
+        "psnr_est": float("inf"),
         "flags": FLAG_AREA_CONSERVED | FLAG_FLUID_SOAK | FLAG_HAS_SNAPSHOTS | (FLAG_HAS_RANS if used_rans else 0),
         "atlas_size": int(sum(pane_atlas_counts)),
         "atlas_hits": int(total_soak_hits_px // max(1, W)),
@@ -1221,6 +1464,170 @@ def decode_soaking_tessera(
     if have_pixels:
         return _subg_to_rgb(out_sg), wire_stats
     return out_sg, wire_stats
+
+
+def decode_soaking_tessera_stream(
+    payload: bytes, T: int, H: int, W: int, water_mask: int = WATER_MASK_FULL
+) -> Tuple[Iterator[np.ndarray], Dict[str, int]]:
+    """
+    O(1) frame-memory streaming decoder for Track 2 (`soaking_tessera`).
+    Reuses two (H, W, 3) frame buffers + zero-copy row-dictionary views, never allocating (T, H, W, 3).
+    """
+    secs, wire_stats = unpack_sections_layered(payload, water_mask=water_mask)
+    hdr = secs[0]
+    assert hdr is not None and len(hdr) >= 2
+    subfmt, n_panes = struct.unpack_from("<BB", hdr, 0)
+    assert subfmt == 1, f"Unsupported fluid screen subformat {subfmt}"
+    off = 2
+    panes = list(struct.unpack_from(f"<{n_panes + 1}H", hdr, off))
+    off += 2 * (n_panes + 1)
+    pane_atlas_counts = list(struct.unpack_from(f"<{n_panes}I", hdr, off))
+    assert panes[0] == 0 and panes[-1] == W
+    assert sum(panes[i + 1] - panes[i] for i in range(n_panes)) == W
+
+    have_struct = (secs[1] is not None)
+    have_pixels = (secs[9] is not None) and (secs[10] is not None)
+
+    def _gen() -> Iterator[np.ndarray]:
+        if not have_struct:
+            zero_frame = np.zeros((H, W, 3), dtype=np.uint8)
+            for _ in range(T):
+                yield zero_frame.copy()
+            return
+
+        ops = np.frombuffer(secs[1], dtype=np.uint8)
+        o_len = np.frombuffer(secs[2], dtype=np.uint8)
+        o_rid_lo = np.frombuffer(secs[3], dtype=np.uint8)
+        o_rid_mid = np.frombuffer(secs[4], dtype=np.uint8)
+        o_rid_hi = np.frombuffer(secs[5], dtype=np.uint8)
+        o_dy = np.frombuffer(secs[6], dtype=np.int8)
+        d_x0 = np.frombuffer(secs[7], dtype=np.uint16)
+        d_w = np.frombuffer(secs[8], dtype=np.uint16)
+
+        atlas_buf = secs[9] if have_pixels else b""
+        dirty_buf = secs[10] if have_pixels else b""
+
+        pane_atlases: List[Optional[np.ndarray]] = []
+        abuf_off = 0
+        for p in range(n_panes):
+            pw = panes[p + 1] - panes[p]
+            n_rows = pane_atlas_counts[p]
+            if have_pixels:
+                n_bytes = n_rows * pw * 3
+                pane_atlases.append(
+                    np.frombuffer(atlas_buf, dtype=np.uint8, count=n_bytes, offset=abuf_off).reshape(n_rows, pw, 3)
+                )
+                abuf_off += n_bytes
+            else:
+                pane_atlases.append(None)
+
+        # Lightweight dry-scan to locate each pane's starting offsets in the pane-major op streams
+        pane_cursors: List[List[int]] = [[0, 0, 0, 0, 0, 0]]
+        if n_panes > 1:
+            op_p = len_p = rid_p = dy_p = d_p = dpix_off = 0
+            for _p in range(n_panes - 1):
+                for _t in range(T):
+                    y = 0
+                    while y < H:
+                        op = int(ops[op_p]); op_p += 1
+                        if op == 0:
+                            ln = int(o_len[len_p]); len_p += 1
+                            y += ln
+                        elif op == 1 or op == 2:
+                            ln = int(o_len[len_p]); len_p += 1
+                            rid_p += 1
+                            y += ln
+                        elif op == 3:
+                            ln = int(o_len[len_p]); len_p += 1
+                            dy_p += 1
+                            y += ln
+                        elif op == 4:
+                            dw = int(d_w[d_p]); d_p += 1
+                            dpix_off += dw * 3
+                            y += 1
+                        else:
+                            raise ValueError(f"Unknown fluid screen opcode {op}")
+                pane_cursors.append([op_p, len_p, rid_p, dy_p, d_p, dpix_off])
+
+        prev_sg = np.zeros((H, W, 3), dtype=np.uint8)
+        cur_sg = np.zeros((H, W, 3), dtype=np.uint8)
+
+        for t in range(T):
+            if t == 0 or not have_pixels:
+                cur_sg.fill(0)
+            frame_area = 0
+            for p in range(n_panes):
+                x0, x1 = panes[p], panes[p + 1]
+                pw = x1 - x0
+                pane_atlas = pane_atlases[p]
+                op_p, len_p, rid_p, dy_p, d_p, dpix_off = pane_cursors[p]
+
+                dst = cur_sg[:, x0:x1, :]
+                prev = prev_sg[:, x0:x1, :] if t > 0 else None
+                y = 0
+                pane_area_t = 0
+                while y < H:
+                    op = int(ops[op_p]); op_p += 1
+                    if op == 0:
+                        ln = int(o_len[len_p]); len_p += 1
+                        if prev is not None and have_pixels:
+                            dst[y:y + ln] = prev[y:y + ln]
+                        elif not have_pixels:
+                            dst[y:y + ln, :, 1] = 24
+                        pane_area_t += ln * pw
+                        y += ln
+                    elif op == 1:
+                        ln = int(o_len[len_p]); len_p += 1
+                        r0 = int(o_rid_lo[rid_p]) | (int(o_rid_mid[rid_p]) << 8) | (int(o_rid_hi[rid_p]) << 16)
+                        rid_p += 1
+                        if have_pixels and pane_atlas is not None:
+                            dst[y:y + ln] = pane_atlas[r0]
+                        else:
+                            dst[y:y + ln, :, 0] = 64
+                        pane_area_t += ln * pw
+                        y += ln
+                    elif op == 2:
+                        ln = int(o_len[len_p]); len_p += 1
+                        r0 = int(o_rid_lo[rid_p]) | (int(o_rid_mid[rid_p]) << 8) | (int(o_rid_hi[rid_p]) << 16)
+                        rid_p += 1
+                        if have_pixels and pane_atlas is not None:
+                            dst[y:y + ln] = pane_atlas[r0:r0 + ln]
+                        else:
+                            dst[y:y + ln, :, 2] = 180
+                        pane_area_t += ln * pw
+                        y += ln
+                    elif op == 3:
+                        ln = int(o_len[len_p]); len_p += 1
+                        dy = int(o_dy[dy_p]); dy_p += 1
+                        if prev is not None and have_pixels:
+                            dst[y:y + ln] = prev[y + dy:y + dy + ln]
+                        else:
+                            dst[y:y + ln, :, 1] = 160
+                        pane_area_t += ln * pw
+                        y += ln
+                    elif op == 4:
+                        dx0 = int(d_x0[d_p]); dw = int(d_w[d_p]); d_p += 1
+                        if prev is not None and have_pixels:
+                            dst[y] = prev[y]
+                        if have_pixels:
+                            nb = dw * 3
+                            dst[y, dx0:dx0 + dw] = np.frombuffer(dirty_buf, dtype=np.uint8, count=nb, offset=dpix_off).reshape(dw, 3)
+                            dpix_off += nb
+                        else:
+                            dst[y, dx0:dx0 + dw, 0] = 240
+                        pane_area_t += pw
+                        y += 1
+                    else:
+                        raise ValueError(f"Unknown fluid screen opcode {op}")
+                assert pane_area_t == H * pw, f"Decoder surface-area invariant violated: {pane_area_t} != {H*pw}"
+                pane_cursors[p] = [op_p, len_p, rid_p, dy_p, d_p, dpix_off]
+                frame_area += pane_area_t
+
+            assert frame_area == H * W, f"Decoder frame {t} area {frame_area} != {H*W}"
+            yield (_subg_to_rgb(cur_sg) if have_pixels else cur_sg.copy())
+            prev_sg, cur_sg = cur_sg, prev_sg
+
+    return _gen(), wire_stats
 
 
 # ---------------------------------------------------------------------------
@@ -1604,8 +2011,137 @@ def decode_world_sponge(
     return recons, wire_stats
 
 
+def decode_world_sponge_stream(
+    payload: bytes, T: int, H: int, W: int, water_mask: int = WATER_MASK_FULL
+) -> Tuple[Iterator[np.ndarray], Dict[str, int]]:
+    """
+    O(1) frame-memory streaming decoder for Track 3 (`soaking_world_sponge`).
+    Yields one (H, W, 3) uint8 frame at a time without materializing (T, H, W, 3).
+    """
+    secs, wire_stats = unpack_sections_layered(payload, water_mask=water_mask)
+    assert secs[0] is not None
+    subver, Gh, Gw, bg_qstep, fg_qstep = struct.unpack("<BBBff", secs[0])
+    assert subver == 2
+    bh, bw = H // 8, W // 8
+    assert bh * bw * 64 == H * W
+
+    have_illum = (secs[1] is not None) and (secs[4] is not None)
+    have_struct = (secs[6] is not None)
+    have_pixels = (secs[9] is not None)
+
+    def _gen() -> Iterator[np.ndarray]:
+        if not have_illum and not have_struct:
+            zero_frame = np.zeros((H, W, 3), dtype=np.uint8)
+            for _ in range(T):
+                yield zero_frame.copy()
+            return
+
+        if have_illum:
+            bg_rec = _decode_image_dct444(secs[1], secs[2], secs[3], H, W, bg_qstep)
+            gd_sp = _unpack_signed_zigzag_i16(secs[4], T * Gh * Gw * 3).reshape(T, Gh, Gw, 3)
+            bd_sp = _unpack_signed_zigzag_i16(secs[5], T * Gh * Gw).reshape(T, Gh, Gw)
+            gain_deltas = np.cumsum(gd_sp, axis=2).astype(np.int16)
+            bias_deltas = np.cumsum(bd_sp, axis=2).astype(np.int16)
+        else:
+            bg_rec = np.zeros((H, W, 3), dtype=np.uint8)
+            gain_deltas = np.zeros((T, Gh, Gw, 3), dtype=np.int16)
+            bias_deltas = np.zeros((T, Gh, Gw), dtype=np.int16)
+
+        modes_all = np.frombuffer(secs[6], dtype=np.uint8).reshape(T, bh * bw) if have_struct else np.zeros((T, bh * bw), dtype=np.uint8)
+        mv_dy = np.frombuffer(secs[7], dtype=np.int8) if have_struct else np.zeros(0, dtype=np.int8)
+        mv_dx = np.frombuffer(secs[8], dtype=np.int8) if have_struct else np.zeros(0, dtype=np.int8)
+
+        if have_pixels and secs[9] is not None:
+            fg_y_arr = _unpack_sparse_dct_blocks(secs[9])
+            fg_co_arr = _unpack_sparse_dct_blocks(secs[10])
+            fg_cg_arr = _unpack_sparse_dct_blocks(secs[11])
+            n_fg = len(fg_y_arr)
+            if n_fg > 0:
+                ry = dct8_inv_batch(fg_y_arr[:, INV_ZIGZAG8].reshape(n_fg, 8, 8).astype(np.float32) * (fg_qstep * _Y_QMAT))
+                rco_ds = dct4_inv_batch(fg_co_arr[:, INV_ZIGZAG4].reshape(n_fg, 4, 4).astype(np.float32) * (fg_qstep * _C4_QMAT))
+                rcg_ds = dct4_inv_batch(fg_cg_arr[:, INV_ZIGZAG4].reshape(n_fg, 4, 4).astype(np.float32) * (fg_qstep * _C4_QMAT))
+                rco = np.repeat(np.repeat(rco_ds, 2, axis=1), 2, axis=2)
+                rcg = np.repeat(np.repeat(rcg_ds, 2, axis=1), 2, axis=2)
+                fg_res_rgb = ycocg_to_rgb_diff(np.stack([ry, rco, rcg], axis=-1))
+            else:
+                fg_res_rgb = np.zeros((0, 8, 8, 3), dtype=np.float32)
+        else:
+            fg_res_rgb = np.zeros((0, 8, 8, 3), dtype=np.float32)
+
+        gain_scale = 256.0
+        bias_scale = 2.0
+        cur_qg = np.full((Gh, Gw, 3), int(gain_scale), dtype=np.int16)
+        cur_qb = np.zeros((Gh, Gw), dtype=np.int16)
+        cur_modes = np.zeros(bh * bw, dtype=np.uint8)
+
+        lit_bg = np.empty((H, W, 3), dtype=np.uint8)
+        prev_rec: Optional[np.ndarray] = None
+        prev_lit_bg: Optional[np.ndarray] = None
+        mv_p = 0
+        fg_p = 0
+
+        for t in range(T):
+            if have_illum:
+                cur_qg = cur_qg + gain_deltas[t]
+                cur_qb = cur_qb + bias_deltas[t]
+                gq_f = np.ascontiguousarray(cur_qg.astype(np.float32) / gain_scale, dtype=np.float32)
+                bq_f = np.ascontiguousarray(cur_qb.astype(np.float32) / bias_scale, dtype=np.float32)
+                CORE.mp6_apply_illum_field(_u8p(bg_rec), _fp(gq_f), _fp(bq_f), H, W, Gh, Gw, _u8p(lit_bg))
+            else:
+                lit_bg.fill(0)
+
+            cur_modes = cur_modes ^ modes_all[t]
+            rec_frame = lit_bg.copy()
+
+            if have_struct:
+                if prev_rec is not None and prev_lit_bg is not None:
+                    prev_comp = np.ascontiguousarray(
+                        np.clip(prev_rec.astype(np.int16) + (lit_bg.astype(np.int16) - prev_lit_bg.astype(np.int16)), 0, 255).astype(np.uint8)
+                    )
+                else:
+                    prev_comp = prev_rec
+
+                m1 = np.where(cur_modes == 1)[0]
+                if len(m1) > 0 and prev_rec is not None:
+                    for tidx in m1.tolist():
+                        by, bx = divmod(tidx, bw)
+                        rec_frame[by * 8:(by + 1) * 8, bx * 8:(bx + 1) * 8] = prev_rec[by * 8:(by + 1) * 8, bx * 8:(bx + 1) * 8]
+
+                mv_tiles = np.where((cur_modes == 2) | (cur_modes == 4))[0]
+                n_mv = len(mv_tiles)
+                if n_mv > 0:
+                    dy_arr = np.ascontiguousarray(mv_dy[mv_p:mv_p + n_mv].astype(np.int16))
+                    dx_arr = np.ascontiguousarray(mv_dx[mv_p:mv_p + n_mv].astype(np.int16))
+                    mv_p += n_mv
+                    if prev_comp is not None:
+                        CORE.mp6_world_sponge_apply_hpel_batch(
+                            _u8p(rec_frame), _u8p(prev_comp), H, W,
+                            _i32p(np.ascontiguousarray(mv_tiles, dtype=np.int32)),
+                            _i16p(dy_arr), _i16p(dx_arr), n_mv
+                        )
+
+                fg_idx = np.where((cur_modes == 2) | (cur_modes == 3))[0]
+                if have_pixels and len(fg_idx) > 0:
+                    for tidx in fg_idx.tolist():
+                        by, bx = divmod(tidx, bw)
+                        y0, x0 = by * 8, bx * 8
+                        pred = rec_frame[y0:y0 + 8, x0:x0 + 8].astype(np.float32)
+                        rec_frame[y0:y0 + 8, x0:x0 + 8] = np.clip(np.rint(pred + fg_res_rgb[fg_p]), 0, 255).astype(np.uint8)
+                        fg_p += 1
+                elif not have_illum and len(fg_idx) > 0:
+                    for tidx in fg_idx.tolist():
+                        by, bx = divmod(tidx, bw)
+                        rec_frame[by * 8:(by + 1) * 8, bx * 8:(bx + 1) * 8, 0] = 220
+
+            yield rec_frame
+            prev_rec = rec_frame
+            prev_lit_bg = lit_bg.copy()
+
+    return _gen(), wire_stats
+
+
 # ---------------------------------------------------------------------------
-# TRACK 1: NEURAL NATURAL VIDEO (Quarter-Pel RDO + Sparse DCT + Quantized MLP)
+# TRACK 1: BLOCK-MOTION + SPARSE DCT FALLBACK (Quarter-Pel RDO + 4:2:0 DCT)
 # ---------------------------------------------------------------------------
 class QuantizedSynthesisMLP:
     def __init__(self, cin: int, hdim: int, cout: int = 3, add_skip: int = 1, seed: int = 7):
@@ -1692,7 +2228,7 @@ def _build_mlp_feats(ycc: np.ndarray, bx: np.ndarray, by: np.ndarray) -> np.ndar
     return np.ascontiguousarray(feat.reshape(-1, 10), dtype=np.float32)
 
 
-def encode_neural(frames_rgb: np.ndarray, quality: float = 40.0) -> Tuple[bytes, dict]:
+def encode_block_dct(frames_rgb: np.ndarray, quality: float = 40.0) -> Tuple[bytes, dict]:
     """Quarter-pel RDO motion + spatial-temporal MV delta + 4:2:0 sparse DCT + quantized post-enhancer MLP."""
     T, H, W, _ = frames_rgb.shape
     B = 16
@@ -1761,7 +2297,7 @@ def encode_neural(frames_rgb: np.ndarray, quality: float = 40.0) -> Tuple[bytes,
         rec_frames[t, :, :, 1] = np.clip(warped[:, :, 1] + np.repeat(np.repeat(rec_rcb_ds, 2, axis=0), 2, axis=1), -0.5, 0.5)
         rec_frames[t, :, :, 2] = np.clip(warped[:, :, 2] + np.repeat(np.repeat(rec_rcr_ds, 2, axis=0), 2, axis=1), -0.5, 0.5)
 
-    # Per-clip quantized Neural Deblocking / Synthesis Enhancer MLP with strict RD gate
+    # Optional per-clip quantized int8 deblocking MLP with strict RD gate
     yy, xx = np.mgrid[0:H, 0:W]
     bx_m = ((xx % 8 == 0) | (xx % 8 == 7)).astype(np.float32)
     by_m = ((yy % 8 == 0) | (yy % 8 == 7)).astype(np.float32)
@@ -1811,7 +2347,7 @@ def encode_neural(frames_rgb: np.ndarray, quality: float = 40.0) -> Tuple[bytes,
     return payload, taste
 
 
-def decode_neural(payload: bytes, T: int, H: int, W: int) -> np.ndarray:
+def decode_block_dct(payload: bytes, T: int, H: int, W: int) -> np.ndarray:
     secs = unpack_sections_adaptive(payload)
     B, y_qstep, c_qstep, res_y_qstep, res_c_qstep = struct.unpack("<Bffff", secs[0])
     bh_m, bw_m = H // B, W // B
@@ -1900,7 +2436,7 @@ def select_auto_mode(frames_rgb: np.ndarray) -> str:
         if stable_frac >= 0.68:
             return "soaking_world_sponge"
 
-    return "neural"
+    return "block_dct"
 
 
 def pack_mp6_v2(
@@ -1914,8 +2450,8 @@ def pack_mp6_v2(
 
     payload_crc = zlib.crc32(payload) & 0xFFFFFFFF
     flags = int(taste.get("flags", 0)) & 0xFF
-    chroma_fmt = 1 if mode_id == MODE_NEURAL else 0
-    tile_sz = 16 if mode_id == MODE_NEURAL else 8
+    chroma_fmt = 1 if mode_id == MODE_BLOCK_DCT else 0
+    tile_sz = 16 if mode_id == MODE_BLOCK_DCT else 8
 
     taste_floats = (
         float(taste.get("novelty_ratio", 0.0)),
@@ -1943,7 +2479,12 @@ def pack_mp6_v2(
 
 
 def inspect_taste_header(blob_or_hdr64: bytes) -> dict:
-    """Instant O(1) 64-byte Taste Signature Header probe with CRC32 verification."""
+    """
+    Instant O(1) 64-byte Taste Signature Header probe with CRC32 verification.
+    Note: CRC32 detects accidental corruption only (not cryptographic authentication against
+    malicious tampering), and `psnr_est_db` / `compression_ratio` are encoder-recorded
+    advisory metadata (not decoder-verified).
+    """
     if len(blob_or_hdr64) < HEADER_SIZE:
         raise ValueError("Truncated MP.6 v1.0 header (< 64 bytes)")
     hdr = blob_or_hdr64[:HEADER_SIZE]
@@ -1958,6 +2499,19 @@ def inspect_taste_header(blob_or_hdr64: bytes) -> dict:
     calc_hcrc = zlib.crc32(hdr[:28] + hdr[32:64]) & 0xFFFFFFFF
     if calc_hcrc != hdr_crc:
         raise ValueError("MP.6 v1.0 header CRC32 integrity check failed")
+    if mode_id not in MODE_NAMES:
+        raise ValueError(f"Unsupported MP.6 mode_id: {mode_id}")
+    if W == 0 or H == 0 or T == 0:
+        raise ValueError(f"Invalid MP.6 dimensions: W={W}, H={H}, T={T}")
+    if W > 16384 or H > 16384 or (W * H) > (16384 * 8192):
+        raise ValueError(f"MP.6 frame dimensions exceed safety cap: {W}x{H}")
+    if fps_den == 0:
+        raise ValueError("Invalid MP.6 fps_den == 0")
+
+    def _safe_round(v: float, nd: int):
+        if math.isfinite(v):
+            return round(v, nd)
+        return float("inf") if v > 0 else float("-inf")
 
     return {
         "magic": magic.decode("latin1"),
@@ -1981,14 +2535,14 @@ def inspect_taste_header(blob_or_hdr64: bytes) -> dict:
         "payload_crc32": f"0x{payload_crc:08X}",
         "header_crc32": f"0x{hdr_crc:08X}",
         "taste_vector": {
-            "novelty_ratio": round(tvec[0], 4),
-            "soak_hit_ratio": round(tvec[1], 4),
-            "motion_magnitude": round(tvec[2], 3),
-            "illumination_energy": round(tvec[3], 4),
-            "sharpness_index": round(tvec[4], 4),
-            "entropy_bpp": round(tvec[5], 4),
-            "psnr_est_db": round(tvec[6], 2),
-            "compression_ratio": round(tvec[7], 1),
+            "novelty_ratio": _safe_round(tvec[0], 4),
+            "soak_hit_ratio": _safe_round(tvec[1], 4),
+            "motion_magnitude": _safe_round(tvec[2], 3),
+            "illumination_energy": _safe_round(tvec[3], 4),
+            "sharpness_index": _safe_round(tvec[4], 4),
+            "entropy_bpp": _safe_round(tvec[5], 4),
+            "psnr_est_db": _safe_round(tvec[6], 2),
+            "compression_ratio": _safe_round(tvec[7], 1),
         },
     }
 
@@ -2017,9 +2571,9 @@ def encode_frames(
     elif chosen == "soaking_world_sponge":
         payload, taste = encode_world_sponge(frames_rgb, quality=quality)
         blob = pack_mp6_v2(MODE_WORLD_SPONGE, W, H, T, fps_num, fps_den, payload, taste)
-    elif chosen == "neural":
-        payload, taste = encode_neural(frames_rgb, quality=quality)
-        blob = pack_mp6_v2(MODE_NEURAL, W, H, T, fps_num, fps_den, payload, taste)
+    elif chosen == "block_dct":
+        payload, taste = encode_block_dct(frames_rgb, quality=quality)
+        blob = pack_mp6_v2(MODE_BLOCK_DCT, W, H, T, fps_num, fps_den, payload, taste)
     else:
         raise ValueError(f"Unknown mode: {chosen}")
     elapsed = time.perf_counter() - t0
@@ -2035,8 +2589,8 @@ def decode_bytes(blob: bytes, water_mask: int = WATER_MASK_FULL) -> Tuple[np.nda
         frames, wire_stats = decode_soaking_tessera(payload, meta["n_frames"], meta["height"], meta["width"], water_mask=water_mask)
     elif mid == MODE_WORLD_SPONGE:
         frames, wire_stats = decode_world_sponge(payload, meta["n_frames"], meta["height"], meta["width"], water_mask=water_mask)
-    elif mid == MODE_NEURAL:
-        frames = decode_neural(payload, meta["n_frames"], meta["height"], meta["width"])
+    elif mid == MODE_BLOCK_DCT:
+        frames = decode_block_dct(payload, meta["n_frames"], meta["height"], meta["width"])
         wire_stats = {
             "total_payload_bytes": len(payload),
             "hydrated_wire_bytes": len(payload),
@@ -2056,6 +2610,77 @@ def decode_bytes(blob: bytes, water_mask: int = WATER_MASK_FULL) -> Tuple[np.nda
     return frames, meta
 
 
+def decode_stream_with_meta(
+    data: bytes, water_mask: int = WATER_MASK_FULL
+) -> Tuple[Iterator[np.ndarray], dict]:
+    """
+    O(1) frame-memory streaming decoder returning (frame_iterator, header_meta).
+    For Track 2 (`soaking_tessera`) and Track 3 (`soaking_world_sponge`), yields one
+    (H, W, 3) uint8 RGB24 frame at a time without allocating the full (T, H, W, 3) tensor.
+    """
+    meta, payload = unpack_mp6_v2(data)
+    mid = meta["mode_id"]
+    if mid == MODE_SOAKING_TESSERA:
+        gen, wire_stats = decode_soaking_tessera_stream(
+            payload, meta["n_frames"], meta["height"], meta["width"], water_mask=water_mask
+        )
+    elif mid == MODE_WORLD_SPONGE:
+        gen, wire_stats = decode_world_sponge_stream(
+            payload, meta["n_frames"], meta["height"], meta["width"], water_mask=water_mask
+        )
+    elif mid == MODE_BLOCK_DCT:
+        frames = decode_block_dct(payload, meta["n_frames"], meta["height"], meta["width"])
+        wire_stats = {
+            "total_payload_bytes": len(payload),
+            "hydrated_wire_bytes": len(payload),
+            "skipped_wire_bytes": 0,
+        }
+        gen = (frames[t] for t in range(meta["n_frames"]))
+    else:
+        raise ValueError(f"Unsupported mode_id {mid}")
+
+    meta["water_mask"] = int(water_mask)
+    wire_stats["wire_reduction_x"] = round(
+        (HEADER_SIZE + wire_stats["total_payload_bytes"]) / float(max(1, HEADER_SIZE + wire_stats["hydrated_wire_bytes"])),
+        2,
+    )
+    meta["wire_stats"] = wire_stats
+    return gen, meta
+
+
+def decode_stream(data: bytes, water_mask: int = WATER_MASK_FULL) -> Iterator[np.ndarray]:
+    """
+    O(1) frame-memory streaming generator yielding one (H, W, 3) uint8 RGB24 frame at a time.
+    """
+    gen, _ = decode_stream_with_meta(data, water_mask=water_mask)
+    yield from gen
+
+
+def write_video_stream_y4m(
+    frame_iter: Iterator[np.ndarray], out_path: str, W: int, H: int, fps_num: int = 30, fps_den: int = 1
+) -> int:
+    """
+    Stream RGB24 frames to a YUV420p `.y4m` file for preview/ffmpeg convenience ONLY.
+    Note: YUV420p subsamples chroma; bit-exact RGB24 lossless verification uses raw RGB24 tensors.
+    """
+    cmd = [
+        "ffmpeg", "-y", "-v", "error",
+        "-f", "rawvideo", "-pix_fmt", "rgb24",
+        "-s", f"{W}x{H}", "-r", f"{fps_num}/{fps_den}", "-i", "pipe:0",
+        "-pix_fmt", "yuv420p", "-f", "yuv4mpegpipe", out_path,
+    ]
+    proc = subprocess.Popen(cmd, stdin=subprocess.PIPE)
+    assert proc.stdin is not None
+    count = 0
+    for frame in frame_iter:
+        proc.stdin.write(np.ascontiguousarray(frame, dtype=np.uint8).tobytes())
+        count += 1
+    proc.stdin.close()
+    if proc.wait() != 0:
+        raise RuntimeError(f"ffmpeg failed streaming {out_path}")
+    return count
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description="MP.6 v1.0 Soaking Artifact Codec")
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -2063,7 +2688,7 @@ def main() -> int:
     pe = sub.add_parser("encode")
     pe.add_argument("input")
     pe.add_argument("output")
-    pe.add_argument("--mode", choices=["auto", "soaking_tessera", "soaking_world_sponge", "neural"], default="auto")
+    pe.add_argument("--mode", choices=["auto", "soaking_tessera", "soaking_world_sponge", "block_dct"], default="auto")
     pe.add_argument("--quality", type=float, default=60.0)
 
     pd = sub.add_parser("decode")
@@ -2084,16 +2709,26 @@ def main() -> int:
         print(json.dumps({"ok": True, "output": args.output, "bytes": sz, "kb": round(sz / 1024.0, 2), "mode": info["mode"], "encode_s": round(info["encode_s"], 3)}))
         return 0
     if args.cmd == "decode":
+        t0 = time.perf_counter()
         with open(args.input, "rb") as f:
             blob = f.read()
-        frames, meta = decode_bytes(blob)
-        write_video_y4m(frames, args.output, fps_num=meta["fps_num"], fps_den=meta["fps_den"])
-        print(json.dumps({"ok": True, "mode": meta["mode"], "frames": meta["n_frames"], "decode_s": round(meta["decode_s"], 3), "decode_fps": round(meta["decode_fps"], 1)}))
+        gen, meta = decode_stream_with_meta(blob)
+        n_out = write_video_stream_y4m(
+            gen, args.output, meta["width"], meta["height"],
+            fps_num=meta["fps_num"], fps_den=meta["fps_den"],
+        )
+        dt = time.perf_counter() - t0
+        print(json.dumps({"ok": True, "mode": meta["mode"], "frames": n_out, "decode_s": round(dt, 3), "decode_fps": round(n_out / max(1e-6, dt), 1)}))
         return 0
     if args.cmd == "info":
         with open(args.input, "rb") as f:
             hdr = f.read(HEADER_SIZE)
-        print(json.dumps(inspect_taste_header(hdr), indent=2))
+        info_dict = inspect_taste_header(hdr)
+        tv = info_dict["taste_vector"]
+        for k, v in list(tv.items()):
+            if isinstance(v, float) and not math.isfinite(v):
+                tv[k] = "inf" if v > 0 else "-inf"
+        print(json.dumps(info_dict, indent=2))
         return 0
     return 1
 
