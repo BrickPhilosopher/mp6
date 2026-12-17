@@ -10,7 +10,7 @@ A standalone, single-file screen-session and static-camera artifact container (`
 
 **Scope Boundary (Up Front):** MP.6 v1.0 is specialized for desktop/IDE/terminal/agent-UI screen recordings and static-camera streams. On handheld moving-camera natural video (`clip4_foreman`), SVT-AV1 wins by **~9x** (`0.11x` vs SVT-AV1, `0.19x` vs `libx265`, `0.21x` vs `libx264`). We keep `clip4_foreman` unhidden in Table 3 so the domain boundary is explicit.
 
-License: **GNU AGPLv3** ([LICENSE](LICENSE)).
+License: **GNU AGPLv3** ([LICENSE](LICENSE)) — commercial licensing available; perpetual royalty-free closed-source exception granted to **Blackfrost-AI** ([LICENSE-EXCEPTION.md](LICENSE-EXCEPTION.md)).
 
 ---
 
