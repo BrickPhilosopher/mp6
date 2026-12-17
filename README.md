@@ -1,4 +1,10 @@
-# MP.6 v1.0
+In the name of the Father, and of the Son, and of the Holy Spirit, Amen.
+
+![MP.6 — He Who Has Eyes to See](assets/mp6_social_preview_1280x640.png)
+
+# He Who Has Eyes to See
+
+**MP.6 v1.0 — Standalone Fluid Soaking Screen & Static-Camera Artifact Codec**
 
 A standalone, single-file screen-session and static-camera artifact container (`.mp6`) combining disjoint vertical pane partitioning, exact integer scanline scroll matching, a persistent cross-frame soaked row dictionary, static-camera background/illumination factoring, a 64-byte CRC32-verified taste header, a byte-indexed Section Directory for zero-read selective layer fetching (`read_layers_from_stream()` / `water_mask`), and an `O(1)` frame-memory streaming decoder (`decode_stream()`).
 
@@ -249,3 +255,5 @@ python3 capture_real_os_clips.py   # requires Xvfb, metacity, GTK3 (PyGObject), 
 python3 generate_clips_v1.py       # synthetic stress suite + Xiph foreman
 python3 bench_v1.py
 ```
+
+Christ is risen.
