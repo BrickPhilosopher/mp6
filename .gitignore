@@ -1,0 +1,11 @@
+__pycache__/
+*.py[cod]
+.pytest_cache/
+libmp6_core.so
+clips/
+out/
+ref_cache.json
+*.mp6
+*.y4m
+*.mkv
+*.mp4
